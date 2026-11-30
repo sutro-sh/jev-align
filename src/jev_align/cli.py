@@ -1641,12 +1641,23 @@ def _latest_fit(saved: SavedFunction) -> float | None:
 
 
 def _latest_holdout_fit(saved: SavedFunction) -> float | None:
-    accepted = [
-        item.holdout_score
-        for item in saved.state.history
-        if item.decision == "accepted" and item.holdout_score is not None
-    ]
-    return accepted[-1] if accepted else None
+    latest = next(
+        (item for item in reversed(saved.state.history) if item.decision == "accepted"),
+        None,
+    )
+    if latest is None:
+        return None
+    if latest.holdout_score != 0.0 or not isinstance(latest.candidate, CandidateSpec):
+        return latest.holdout_score
+
+    # An older round can have stored zero for undefined F1. Check its counts.
+    path = saved.directory / f"round-{latest.round_number:04d}-report.json"
+    try:
+        report = RoundReport.from_dict(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError, KeyError):
+        return latest.holdout_score
+    metrics = report.proposed_holdout_metrics
+    return metrics.f1 if isinstance(metrics, BinaryMetrics) else latest.holdout_score
 
 
 def _function_name(saved: SavedFunction) -> str:
@@ -1694,8 +1705,10 @@ def _function_card(saved: SavedFunction, *, selected: bool = False) -> Panel:
     if fit is not None:
         details.add_row("Latest fit", f"{fit:.3f} (training labels)")
     holdout_fit = _latest_holdout_fit(saved)
-    if holdout_fit is not None:
-        details.add_row("Latest held-out", f"{holdout_fit:.3f}")
+    if holdout_fit is not None or (accepted and state.holdout_fraction):
+        details.add_row(
+            "Latest held-out", f"{holdout_fit:.3f}" if holdout_fit is not None else "—"
+        )
     if saved.certainty is not None:
         details.add_row("Pool certainty", f"{saved.certainty:.1%}")
     if state.pending_candidate is not None:
@@ -2127,12 +2140,14 @@ def _prompt_rationale() -> str | object:
     return rationale
 
 
-def _change_text(value: float, *, regression_style: str = "red") -> Text:
+def _change_text(value: float | None, *, regression_style: str = "red") -> Text:
+    if value is None:
+        return Text("—", style="dim")
     style = "green" if value > 0 else regression_style if value < 0 else "dim"
     return Text(f"{value:+.3f}", style=style)
 
 
-def _metric_display(metrics: object) -> tuple[str, str, float]:
+def _metric_display(metrics: object) -> tuple[str, str, float | None]:
     if isinstance(metrics, ScoreMetrics):
         return (
             "Ordinal fit",
@@ -2152,6 +2167,8 @@ def _metric_display(metrics: object) -> tuple[str, str, float]:
             metrics.macro_f1,
         )
     assert isinstance(metrics, BinaryMetrics)
+    if metrics.f1 is None:
+        return "F1", "—", None
     return (
         "F1",
         f"{metrics.f1:.3f} · P {metrics.precision:.3f} · R {metrics.recall:.3f}",
@@ -2169,12 +2186,42 @@ def _add_metric_row(
     proposed_name, proposed_text, proposed_value = _metric_display(proposed)
     if metric_name != proposed_name:
         raise ValueError("current and proposed metrics use different task types")
+    change = (
+        proposed_value - previous_value
+        if proposed_value is not None and previous_value is not None
+        else None
+    )
     table.add_row(
         f"{split} {metric_name}",
         previous_text,
         proposed_text,
-        _change_text(proposed_value - previous_value),
+        _change_text(change),
     )
+
+
+def _add_binary_holdout_accuracy(
+    table: Table, previous: BinaryMetrics, proposed: BinaryMetrics
+) -> None:
+    previous_correct = previous.tp + previous.tn
+    proposed_correct = proposed.tp + proposed.tn
+    previous_total = previous_correct + previous.fp + previous.fn
+    proposed_total = proposed_correct + proposed.fp + proposed.fn
+    if not previous_total or not proposed_total:
+        return
+
+    previous_accuracy = previous_correct / previous_total
+    proposed_accuracy = proposed_correct / proposed_total
+    table.add_row(
+        "Held-out accuracy",
+        f"{previous_correct}/{previous_total} correct",
+        f"{proposed_correct}/{proposed_total} correct",
+        _change_text(proposed_accuracy - previous_accuracy),
+    )
+    if previous.f1 is None or proposed.f1 is None:
+        table.caption = (
+            "No positive examples in the held-out set. "
+            "F1 is undefined when all predictions are negative."
+        )
 
 
 def _metrics_table(report: RoundReport) -> Table:
@@ -2186,16 +2233,12 @@ def _metrics_table(report: RoundReport) -> Table:
     _add_metric_row(
         table, "Training", report.previous_metrics, report.proposed_metrics
     )
-    if (
-        report.previous_holdout_metrics is not None
-        and report.proposed_holdout_metrics is not None
-    ):
-        _add_metric_row(
-            table,
-            "Held-out",
-            report.previous_holdout_metrics,
-            report.proposed_holdout_metrics,
-        )
+    previous = report.previous_holdout_metrics
+    proposed = report.proposed_holdout_metrics
+    if previous is not None and proposed is not None:
+        _add_metric_row(table, "Held-out", previous, proposed)
+        if isinstance(previous, BinaryMetrics) and isinstance(proposed, BinaryMetrics):
+            _add_binary_holdout_accuracy(table, previous, proposed)
     return table
 
 
@@ -2346,7 +2389,7 @@ def _gepa_completion_text(report: RoundReport) -> Text:
         _, _, proposed_score = _metric_display(report.proposed_metrics)
         reason = (
             "perfect training score"
-            if proposed_score >= 1.0
+            if proposed_score is not None and proposed_score >= 1.0
             else "a stopping condition was reached"
         )
         return Text(

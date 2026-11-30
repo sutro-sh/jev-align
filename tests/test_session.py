@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
+
+import pytest
 
 from jev_align.models import (
     CandidateHistory,
@@ -124,8 +127,9 @@ def test_mocked_round_persists_pending_diff_and_accepts(tmp_path, monkeypatch) -
     assert resumed_jev.calls == 0
 
 
+@pytest.mark.parametrize("holdout_is_positive", [False, True])
 def test_holdout_labels_are_added_separately_and_never_sent_to_gepa(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, holdout_is_positive
 ) -> None:
     candidate = CandidateSpec(
         instructions="seed",
@@ -149,12 +153,14 @@ def test_holdout_labels_are_added_separately_and_never_sent_to_gepa(
         for index in range(1, 9)
     ]
 
+    positive_rows = {1, 3, 5, 7, 8} if holdout_is_positive else {1, 3, 5}
+
     class ParityJev:
         def evaluate_many(self, _candidate, selected_stories):
             return [
                 Prediction(
                     story_id=story.id,
-                    probability=0.9 if story.row_number % 2 else 0.1,
+                    probability=0.9 if story.row_number in positive_rows else 0.1,
                 )
                 for story in selected_stories
             ]
@@ -217,8 +223,14 @@ def test_holdout_labels_are_added_separately_and_never_sent_to_gepa(
             report.previous_holdout_metrics.tn,
         )
     ) == 1
+    expected_f1 = 1.0 if holdout_is_positive else None
+    assert report.proposed_holdout_metrics.f1 == expected_f1
+    saved_report = json.loads(
+        (store.directory / "round-0001-report.json").read_text(encoding="utf-8")
+    )
+    assert saved_report["proposed_holdout_metrics"]["f1"] == expected_f1
     session.decide("accept")
-    assert store.load_state().history[-1].holdout_score is not None
+    assert store.load_state().history[-1].holdout_score == expected_f1
 
 
 def test_rewind_restores_candidate_and_reopens_previous_labeling_round(
