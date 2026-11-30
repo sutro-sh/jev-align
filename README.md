@@ -66,6 +66,10 @@ The guided **Advanced** menu configures:
 - An optional 20% held-out evaluation set.
 - GEPA's metric-call budget for guided labeling, which defaults to 300.
 
+Binary held-out reports show accuracy alongside positive-class F1. When all
+held-out labels and predictions are negative, F1 is undefined and appears as
+`—`. The round's saved F1 is empty in that case.
+
 By default, `jev-align` uses the first 1,000 rows—or the entire dataset when it
 is smaller—and lets you concatenate all fields or select specific columns.
 

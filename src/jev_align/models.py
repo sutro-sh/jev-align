@@ -376,7 +376,7 @@ class BinaryMetrics(BaseModel):
     tn: int
     precision: float
     recall: float
-    f1: float
+    f1: float | None
 
 
 class ClassMetrics(BaseModel):

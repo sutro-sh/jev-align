@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from click import unstyle
+from rich.console import Console
 
 from jev_align.cli import (
     _acquisition_context,
@@ -19,6 +20,7 @@ from jev_align.cli import (
     _show_current_uncertainty,
     console,
 )
+from jev_align.metrics import binary_metrics
 from jev_align.models import (
     BinaryMetrics,
     CandidateSpec,
@@ -647,9 +649,52 @@ def test_metrics_table_shows_training_and_heldout_scores_together() -> None:
     with console.capture() as capture:
         console.print(table)
 
-    assert table.row_count == 2
-    assert "Training F1" in capture.get()
-    assert "Held-out F1" in capture.get()
+    output = capture.get()
+    assert table.row_count == 3
+    assert "Training F1" in output
+    assert "Held-out F1" in output
+    assert "Held-out accuracy" in output
+    assert "No positive examples" not in output
+
+
+def test_heldout_accuracy_distinguishes_correct_negatives_from_a_false_positive() -> None:
+    candidate = CandidateSpec(
+        instructions="Is it aviation?",
+        true_criteria="Aviation.",
+        false_criteria="Other topics.",
+    )
+    training = binary_metrics([True, False], [True, False])
+    heldout = [False, False]
+    report = RoundReport(
+        previous_candidate=candidate,
+        proposed_candidate=candidate,
+        previous_metrics=training,
+        proposed_metrics=training,
+        previous_holdout_metrics=binary_metrics(heldout, [False, False]),
+        proposed_holdout_metrics=binary_metrics(heldout, [True, False]),
+        previous_ambiguity={},
+        proposed_ambiguity={},
+        total_metric_calls=10,
+        configured_metric_budget=300,
+    )
+
+    report_console = Console(width=100)
+    with report_console.capture() as capture:
+        report_console.print(_metrics_table(RoundReport.from_dict(report.as_dict())))
+
+    output = capture.get()
+    f1_row = next(line for line in output.splitlines() if "Held-out F1" in line)
+    assert [cell.strip() for cell in f1_row.split("│")[2:5]] == [
+        "—", "0.000 · P 0.000 · R 0.000", "—",
+    ]
+    assert "Held-out accuracy" in output
+    accuracy_row = next(
+        line for line in output.splitlines() if "Held-out accuracy" in line
+    )
+    assert "2/2 correct" in accuracy_row
+    assert "1/2 correct" in accuracy_row
+    assert "-0.500" in accuracy_row
+    assert "No positive examples in the held-out set" in output
 
 
 def test_label_context_identifies_uncertainty_and_random_audit_samples() -> None:
@@ -1913,6 +1958,56 @@ def test_function_cards_show_saved_run_details(tmp_path: Path) -> None:
     assert "100 rows · 5 labeled" in output
     assert "0.900 (training labels)" in output
     assert "80.0%" in output
+
+
+@pytest.mark.parametrize(
+    ("score", "legacy_prediction", "display"),
+    [
+        (None, None, "—"),
+        (0.0, False, "—"),
+        (0.0, True, "0.000"),
+        (0.0, None, "0.000"),
+    ],
+)
+def test_function_card_distinguishes_undefined_heldout_f1_from_zero(
+    tmp_path: Path, score: float | None, legacy_prediction: bool | None, display: str
+) -> None:
+    saved = _saved_binary_function(tmp_path)
+    saved.state.holdout_fraction = 0.2
+    saved.state.history[-1].holdout_score = 0.75
+    candidate = saved.state.current_candidate
+    saved.state.history.append(
+        CandidateHistory(
+            round_number=2,
+            candidate=candidate,
+            decision="accepted",
+            holdout_score=score,
+        )
+    )
+    if legacy_prediction is not None:
+        training = binary_metrics([True, False], [True, False])
+        holdout = binary_metrics([False], [legacy_prediction])
+        report = RoundReport(
+            previous_candidate=candidate,
+            proposed_candidate=candidate,
+            previous_metrics=training,
+            proposed_metrics=training,
+            previous_holdout_metrics=holdout,
+            proposed_holdout_metrics=holdout,
+            previous_ambiguity={},
+            proposed_ambiguity={},
+            total_metric_calls=1,
+            configured_metric_budget=1,
+        ).as_dict()
+        report["proposed_holdout_metrics"]["f1"] = 0.0
+        RunStore(saved.directory).write_json("round-0002-report.json", report)
+
+    with console.capture() as capture:
+        console.print(cli._function_card(saved))
+    score_row = next(
+        line for line in capture.get().splitlines() if "Latest held-out" in line
+    )
+    assert score_row.split()[-2] == display
 
 
 def test_squash_function_action_distinguishes_review_from_new_exploration(

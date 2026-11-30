@@ -623,6 +623,7 @@ class F1BatchEvaluator:
                 predicted = [_binary_label(prediction) for prediction in predictions]
                 expected = [bool(example["label"]) for example in examples]
                 metrics = binary_metrics(expected, predicted)
+                assert metrics.f1 is not None
                 score = metrics.f1
 
             for index, example, prediction, got, want in zip(

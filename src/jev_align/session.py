@@ -35,6 +35,15 @@ from .optimizer import evaluate_labeled_candidate, optimize_candidate
 from .persistence import RunStore
 
 
+def _holdout_metrics(
+    metrics: ClassificationMetrics | None,
+) -> ClassificationMetrics | None:
+    """Represent undefined binary F1 in current and previously saved reports."""
+    if isinstance(metrics, BinaryMetrics) and metrics.tp + metrics.fp + metrics.fn == 0:
+        return metrics.model_copy(update={"f1": None})
+    return metrics
+
+
 @dataclass
 class RoundReport:
     previous_candidate: TaskSpec
@@ -52,6 +61,10 @@ class RoundReport:
     proposed_holdout_metrics: ClassificationMetrics | None = None
     previous_capture_ambiguity: dict[str, float | int] | None = None
     proposed_capture_ambiguity: dict[str, float | int] | None = None
+
+    def __post_init__(self) -> None:
+        self.previous_holdout_metrics = _holdout_metrics(self.previous_holdout_metrics)
+        self.proposed_holdout_metrics = _holdout_metrics(self.proposed_holdout_metrics)
 
     def as_dict(self) -> dict[str, Any]:
         return {
